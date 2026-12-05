@@ -1,19 +1,26 @@
 name: Azure Static Web Apps CI/CD
-
-on:
-  push:
-    branches:
-      - main
+'on':
   pull_request:
-    types: [opened, synchronize, reopened, closed]
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - closed
     branches:
       - main
-  # Deploys run on push and PRs only: no scheduled rebuild (ADR 0005 D2). The
-  # calendar stays current because /api/calendar resolves it at request time.
-
+  workflow_dispatch:
+    inputs:
+      native_run:
+        description: Successful Forgejo Mahjong package run ID
+        type: string
+        required: true
+      web_digest:
+        description: Site and calendar ZIP SHA-256
+        type: string
+        required: true
 jobs:
   build_and_deploy_job:
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'closed')
+    if: github.event_name == 'pull_request' && github.event.action != 'closed'
     runs-on: ubuntu-latest
     name: Build and Deploy Job
     steps:
@@ -27,13 +34,10 @@ jobs:
         with:
           azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          action: "upload"
-          ###### Repository/Build Configurations ######
-          app_location: "/"        # App source code path
-          api_location: "api"      # SWA-managed Functions: calendar, events editor + CRM
-          output_location: "out"   # Next.js static export output
-          ###### End of Repository/Build Configurations ######
-
+          action: upload
+          app_location: /
+          api_location: api
+          output_location: out
   close_pull_request_job:
     if: github.event_name == 'pull_request' && github.event.action == 'closed'
     runs-on: ubuntu-latest
@@ -44,4 +48,88 @@ jobs:
         uses: Azure/static-web-apps-deploy@v1
         with:
           azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
-          action: "close"
+          action: close
+  intake:
+    name: Receive Forgejo release artifact
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'ForITLLC/mahjong-for-the-girls' && github.ref == 'refs/heads/main'
+    runs-on:
+      - self-hosted
+      - Linux
+      - X64
+      - forit-linux
+    environment: production
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    outputs:
+      artifact_id: ${{ steps.retain.outputs.artifact-id }}
+    steps:
+      - name: Verify packaged site and calendar API
+        env:
+          NATIVE_RUN: ${{ inputs.native_run }}
+          WEB_DIGEST: ${{ inputs.web_digest }}
+          FORGEJO_READER: ${{ secrets.FORGEJO_MAHJONG_ARTIFACT_READER }}
+        run: "set -eu\npython3 - <<'FORIT_INTAKE'\nimport hashlib\nimport json\nimport os\nfrom pathlib import Path\nimport re\nimport shutil\nimport urllib.request\nimport zipfile\n\nclass NoRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, *args, **kwargs):\n        return None\n\ndef require(condition, message):\n    if not condition:\n        raise SystemExit(message)\n\nsha, rid = os.environ[\"GITHUB_SHA\"], os.environ[\"NATIVE_RUN\"]\nrequire(re.fullmatch(r\"[a-f0-9]{40}\", sha) and re.fullmatch(r\"[1-9][0-9]{0,12}\", rid),\n        \"Invalid native run identity\")\nlimit = 512 * 1024 * 1024\nopener = urllib.request.build_opener(NoRedirect())\nbase = \"https://forit-orca.taildca4f1.ts.net/api/v1/repos/ForIT/mahjong-for-the-girls/actions\"\nheaders = {\"Authorization\": \"Bearer \" + os.environ[\"FORGEJO_READER\"]}\n\ndef get(path):\n    return opener.open(urllib.request.Request(base + path, headers=headers), timeout=90)\n\ndef read(path):\n    with get(path)\
+          \ as response:\n        return json.loads(response.read(1024 * 1024))\n\nrun = read(\"/runs/\" + rid)\nrequire(run[\"id\"] == int(rid) and run[\"commit_sha\"] == sha and run[\"status\"] == \"success\"\n        and run[\"workflow_id\"] == \"swa-production.yml\", \"Native run does not match release\")\nartifacts = read(\"/runs/\" + rid + \"/artifacts\")\nrequire(len(artifacts) == 1, \"Expected one native package\")\nartifact = artifacts[0]\nrequire(artifact[\"name\"] == \"appservice-package\" and artifact[\"run_id\"] == int(rid)\n        and not artifact[\"expired\"] and type(artifact[\"id\"]) is int\n        and 0 < artifact[\"size_in_bytes\"] <= limit, \"Native package metadata differs\")\nroot = Path(os.environ[\"RUNNER_TEMP\"]) / \"mahjong-intake\"\nroot.mkdir(mode=0o700)\narchive = root / \"native.zip\"\nwith get(\"/artifacts/\" + str(artifact[\"id\"]) + \"/zip\") as response, archive.open(\"xb\") as target:\n    for chunk in iter(lambda: response.read(1024 * 1024), b\"\"):\n\
+          \        require(target.tell() + len(chunk) <= limit, \"Native ZIP exceeds limit\")\n        target.write(chunk)\nweb = root / \"deploy.zip\"\nwith zipfile.ZipFile(archive) as package:\n    require(sorted(package.namelist()) == [\"deploy.zip\", \"release-manifest.json\"]\n            and sum(entry.file_size for entry in package.infolist()) <= limit\n            and package.getinfo(\"release-manifest.json\").file_size <= 1024, \"Native ZIP entries differ\")\n    manifest = json.loads(package.read(\"release-manifest.json\"))\n    require(manifest[\"sha\"] == sha and manifest[\"run\"] == rid, \"Native package provenance differs\")\n    with package.open(\"deploy.zip\") as stream, web.open(\"xb\") as destination:\n        shutil.copyfileobj(stream, destination)\n    with web.open(\"rb\") as stream:\n        require(os.environ[\"WEB_DIGEST\"] == manifest[\"artifact_sha256\"] ==\n                hashlib.file_digest(stream, \"sha256\").hexdigest(), \"Native package checksum differs\"\
+          )\narchive.unlink()\nwith zipfile.ZipFile(web) as package:\n    require(package.getinfo(\"release.json\").file_size <= 1024\n            and json.loads(package.read(\"release.json\")) == {\"sha\": sha}, \"Web package SHA differs\")\nprint(f\"Verified the deployment package from Forgejo run {rid} at {sha}\")\nFORIT_INTAKE\n"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: retain
+        with:
+          name: mahjong-release
+          path: ${{ runner.temp }}/mahjong-intake/deploy.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+  publish:
+    name: Publish Mahjong
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'ForITLLC/mahjong-for-the-girls' && github.ref == 'refs/heads/main'
+    needs: intake
+    runs-on:
+      - self-hosted
+      - Linux
+      - X64
+      - forit-linux
+    environment: production
+    permissions:
+      contents: read
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.intake.outputs.artifact_id }}
+          merge-multiple: true
+      - name: Verify the signed site and calendar ZIP
+        env:
+          WEB_DIGEST: ${{ inputs.web_digest }}
+        run: 'set -euo pipefail
+
+          printf ''%s  deploy.zip\n'' "$WEB_DIGEST" | sha256sum -c
+
+          test ! -e .forit-production
+
+          mkdir .forit-production
+
+          unzip -q deploy.zip -d .forit-production
+
+          test -s .forit-production/public/index.html
+
+          test -s .forit-production/api/src/functions/calendar.js
+
+          jq -e --arg sha "$GITHUB_SHA" ''.sha == $sha'' .forit-production/public/release.json >/dev/null'
+      - name: Upload the packaged site and calendar API
+        uses: Azure/static-web-apps-deploy@1a947af9992250f3bc2e68ad0754c0b0c11566c9
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+          action: upload
+          app_location: .forit-production/public
+          api_location: .forit-production/api
+          output_location: ''
+          skip_app_build: true
+          skip_api_build: true
+      - name: Remove extracted production ZIP
+        if: always()
+        run: rm -rf -- .forit-production deploy.zip
