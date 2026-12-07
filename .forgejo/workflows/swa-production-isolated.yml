@@ -1,0 +1,92 @@
+name: SWA production (Forgejo)
+'on':
+  workflow_dispatch: {}
+  push:
+    branches:
+    - main
+concurrency:
+  group: swa-production
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: forit-swa-build
+    steps:
+    - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Build exact source
+      env:
+        NEXT_TELEMETRY_DISABLED: '1'
+      run: "set -eu\ntest \"$(git rev-parse HEAD)\" = \"$GITHUB_SHA\"\ntest ! -e .forit-node\nmkdir .forit-node\ncurl --fail --silent --show-error --location --proto '=https' https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.xz --output .forit-node/node-v22.23.4-linux-x64.tar.xz\nprintf '%s  %s\\n' 1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce .forit-node/node-v22.23.4-linux-x64.tar.xz | sha256sum -c\ntar -xJf .forit-node/node-v22.23.4-linux-x64.tar.xz -C .forit-node --strip-components=1\nexport PATH=\"$PWD/.forit-node/bin:$PATH\"\ntest \"$(node --version)\" = v22.23.4\nnpm ci --no-audit --no-fund\nnpm run build\nmkdir release\ncp -a out release/site\nif test -f staticwebapp.config.json; then if test -f release/site/staticwebapp.config.json; then cmp staticwebapp.config.json release/site/staticwebapp.config.json; else cp staticwebapp.config.json release/site/staticwebapp.config.json; fi; fi\ntest -f release/site/staticwebapp.config.json\nnode -e 'require(\"\
+        fs\").writeFileSync(\"release/site/release.json\", JSON.stringify({sha:process.env.GITHUB_SHA,run:process.env.GITHUB_RUN_ID})+\"\\n\")' \nnode -e 'const fs=require(\"fs\");const p=\"release/site/staticwebapp.config.json\";const d=JSON.parse(fs.readFileSync(p));if(d.platform!==undefined&&(typeof d.platform!==\"object\"||Array.isArray(d.platform)||d.platform===null))process.exit(1);d.platform??={};if(d.platform.apiRuntime!==undefined&&d.platform.apiRuntime!==\"node:22\")process.exit(1);d.platform.apiRuntime=\"node:22\";fs.writeFileSync(p,JSON.stringify(d,null,2)+\"\\n\")'\nmkdir release/api\ncp -a api/host.json api/package.json api/package-lock.json api/partiful-sources.txt api/src release/api/\n(cd release/api && npm ci --omit=dev --no-audit --no-fund && rm -rf node_modules/.bin)"
+    - name: Retain pinned publisher and manifest
+      run: 'set -eu
+
+        docker image inspect mcr.microsoft.com/appsvc/staticappsclient@sha256:026b202feacf67ec0acd4846a1d17953f6c3c8ff912a1c0ec29aa6000a495f12 >/dev/null 2>&1 || docker pull mcr.microsoft.com/appsvc/staticappsclient@sha256:026b202feacf67ec0acd4846a1d17953f6c3c8ff912a1c0ec29aa6000a495f12
+
+        docker run --rm --network none --entrypoint sh mcr.microsoft.com/appsvc/staticappsclient@sha256:026b202feacf67ec0acd4846a1d17953f6c3c8ff912a1c0ec29aa6000a495f12 -c ''cd /bin/staticsites && test -z "$(find . -type l -print -quit)" && tar --sort=name --mtime=@0 --numeric-owner --owner=0 --group=0 -cf - .'' > release/StaticSitesClient.tar
+
+        test "$(stat -c %s release/StaticSitesClient.tar)" = 82688000
+
+        cd release
+
+        printf ''%s  %s\n'' 6457e23f7b06d3abec63b6a70deeb14027b48a5bc0f5ed538fb14bd1bdf28579 StaticSitesClient.tar | sha256sum -c
+
+        test -z "$(find . -type l -print -quit)"
+
+        find site api -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+
+        sha256sum SHA256SUMS'
+    - uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e
+      with:
+        name: swa-release
+        path: release
+        retention-days: 14
+  publish:
+    needs: build
+    runs-on: forit-swa-publisher
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    steps:
+    - uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e
+      with:
+        name: swa-release
+        path: release
+    - name: Verify exact artifact and isolated publisher
+      run: 'set -eu
+
+        test ! -S /var/run/docker.sock || test ! -w /var/run/docker.sock
+
+        cd release
+
+        printf ''%s  %s\n'' 6457e23f7b06d3abec63b6a70deeb14027b48a5bc0f5ed538fb14bd1bdf28579 StaticSitesClient.tar | sha256sum -c
+
+        test -z "$(find . -type l -print -quit)"
+
+        sha256sum -c SHA256SUMS
+
+        node -e ''const r=require("./site/release.json"); if(r.sha!==process.env.GITHUB_SHA||r.run!==process.env.GITHUB_RUN_ID) process.exit(1)''
+
+        mkdir action-client; tar --extract --file StaticSitesClient.tar --directory action-client --no-same-owner; test -x action-client/StaticSitesClient'
+    - name: Publish prebuilt site
+      env:
+        DEPLOYMENT_TOKEN: ${{ secrets.SWA_DEPLOY_TOKEN }}
+      run: 'set -eu
+
+        test -n "$DEPLOYMENT_TOKEN"
+
+        test "$(realpath "$GITHUB_WORKSPACE")" = "$(pwd -P)"
+
+        unset INPUT_GITHUB_ID_TOKEN INPUT_REPO_TOKEN
+
+        export INPUT_AZURE_STATIC_WEB_APPS_API_TOKEN="$DEPLOYMENT_TOKEN"
+
+        unset DEPLOYMENT_TOKEN
+
+        export INPUT_ACTION=upload INPUT_APP_LOCATION=release/site INPUT_API_LOCATION=release/api INPUT_OUTPUT_LOCATION= INPUT_SKIP_APP_BUILD=true INPUT_SKIP_API_BUILD=true INPUT_CONFIG_FILE_LOCATION=release/site INPUT_PRODUCTION_BRANCH=main
+
+        (cd release/action-client && ./StaticSitesClient upload)'
+    - name: Verify live source identity
+      env:
+        SWA_HOST: gentle-glacier-0b0f66910.7.azurestaticapps.net
+      run: "set -eu\nnode -e '\nconst sha=process.env.GITHUB_SHA, run=process.env.GITHUB_RUN_ID;\n(async()=>{ const deadline=Date.now()+90000; while(Date.now()<deadline) {\n  try { const u=new URL(\"https://\"+process.env.SWA_HOST+\"/release.json\");u.searchParams.set(\"check\",String(Date.now()));\n    const r=await fetch(u,{cache:\"no-store\",signal:AbortSignal.timeout(10000)});\n    if(r.ok){const a=await r.json();if(a.sha===sha&&a.run===run){console.log(JSON.stringify(a));return;}}\n  } catch(e){console.log(\"Readback pending:\",e.name);}\n  await new Promise(r=>setTimeout(r,2000));\n} throw new Error(\"Production readback did not settle; reconcile before retry\");\n})().catch(e=>{console.error(e.message);process.exitCode=1;})'"
