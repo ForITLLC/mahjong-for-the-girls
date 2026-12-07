@@ -87,7 +87,15 @@ jobs:
 
         export INPUT_ACTION=upload INPUT_APP_LOCATION=release/site INPUT_API_LOCATION=release/api INPUT_OUTPUT_LOCATION= INPUT_SKIP_APP_BUILD=true INPUT_SKIP_API_BUILD=true INPUT_CONFIG_FILE_LOCATION=release/site INPUT_PRODUCTION_BRANCH=main
 
-        (cd release/action-client && ./StaticSitesClient upload)'
+        # The client appends GitHub file commands Forgejo''s runner cannot parse
+
+        # (Mahjong job 2811: "invalid format ''''" after Azure Succeeded); keep them private.
+
+        client_out="$(mktemp)"; client_env="$(mktemp)"
+
+        (cd release/action-client && GITHUB_OUTPUT="$client_out" GITHUB_ENV="$client_env" ./StaticSitesClient upload)
+
+        echo "client file commands withheld: output $(wc -l <"$client_out") lines, env $(wc -l <"$client_env") lines"'
     - name: Verify live source identity
       env:
         SWA_HOST: gentle-glacier-0b0f66910.7.azurestaticapps.net
