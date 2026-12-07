@@ -67,7 +67,9 @@ jobs:
 
         node -e ''const r=require("./site/release.json"); if(r.sha!==process.env.GITHUB_SHA||r.run!==process.env.GITHUB_RUN_ID) process.exit(1)''
 
-        mkdir action-client; tar --extract --file StaticSitesClient.tar --directory action-client --no-same-owner; test -x action-client/StaticSitesClient'
+        mkdir action-client; tar --extract --file StaticSitesClient.tar --directory action-client --no-same-owner; test -x action-client/StaticSitesClient
+
+        chmod -R u=rwX,go=rX site api'
     - name: Publish prebuilt site
       env:
         DEPLOYMENT_TOKEN: ${{ secrets.SWA_DEPLOY_TOKEN }}
