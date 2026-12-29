@@ -1,0 +1,446 @@
+name: Publish site
+'on':
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+# One publish at a time, its outside check included. A new merge waits for the running one.
+# With two sites in one repository, each has its own file and its own group name.
+concurrency:
+  group: publish-site
+  cancel-in-progress: false
+
+# None of these is a secret.
+env:
+  ISSUER: 'https://git.forit.io/api/actions'
+  SUBJECT: 'repo:ForIT-3/mahjong-for-the-girls-156:ref:refs/heads/main'
+  TENANT: 'c0efa09e-4bda-4a9d-a177-4c77076b7f76'
+  CLIENT: '025244ad-4952-4430-8587-73ebfdd5da45'
+  SITE: '/subscriptions/147a19b0-f6a7-4b0b-89e9-49f4aabd1435/resourceGroups/rg-mahjong-website-centralus/providers/Microsoft.Web/staticSites/swa-mahjong-website'
+  # Leave out a host that redirects or asks for a sign-in.
+  HOSTS: 'mahjongforthegirls.com www.mahjongforthegirls.com gentle-glacier-0b0f66910.7.azurestaticapps.net'
+  # On each line a path, a space and plain text that its reply must contain. No < or >
+  # and no empty line. With an API, one line is a path of the API.
+  CHECKS: |
+    / Mahjong for the Girls
+    /api/calendar "events"
+
+jobs:
+  # Runs the site's code. No sign-in and no secret.
+  build:
+    runs-on: forit-release
+    container:
+      image: docker.io/library/node:22-bookworm@sha256:a9d1a8d55c021ed343f07bf360b214da01a663c00e1ea1ab925e64b296611a31
+    timeout-minutes: 30
+    outputs:
+      manifest: ${{ steps.package.outputs.manifest }}
+    steps:
+      - name: Refuse a placeholder, another branch or a rerun
+        shell: python3 -I -S {0}
+        run: |
+          import os
+          import re
+
+          env = os.environ
+          GUID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+          HOST = r"[a-z0-9-]+(?:\.[a-z0-9-]+)+"
+          SHAPES = {
+              "ISSUER": "https://" + HOST + "/api/actions",
+              "SUBJECT": r"repo:([\w.-]+)-\d+/([\w.-]+)-\d+:ref:(refs/heads/(?:main|master))",
+              "TENANT": GUID,
+              "CLIENT": GUID,
+              "SITE": "/subscriptions/" + GUID + r"/resourceGroups/[\w().-]+/providers/Microsoft\.Web/staticSites/[\w-]+",
+              "HOSTS": HOST + "(?: " + HOST + ")*",
+              "CHECKS": r"(?:/[^\s<>]* [^<>\n]+\n)+",
+          }
+          found = {name: re.fullmatch(shape, env[name]) for name, shape in SHAPES.items()}
+          for name, match in found.items():
+              if not match:
+                  raise SystemExit(f"{name} is missing or has the wrong form")
+          owner, repository, ref = found["SUBJECT"].groups()
+          if (env["FORGEJO_REPOSITORY"], env["FORGEJO_REF"]) != (owner + "/" + repository, ref):
+              raise SystemExit("This is not the branch that SUBJECT names")
+          if env["FORGEJO_EVENT_NAME"] not in ("push", "workflow_dispatch") or env["FORGEJO_RUN_ATTEMPT"] != "1":
+              raise SystemExit("Start a new run. A rerun is refused")
+          if env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
+              raise SystemExit("The build job must not have a sign-in")
+      - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ forgejo.sha }}
+          persist-credentials: false
+      - name: Build and test the site
+        run: bash .forgejo/build-site.sh
+      - name: Check what the build left
+        shell: python3 -I -S {0}
+        run: |
+          import json
+          from pathlib import Path
+          import re
+
+          config, api = Path("release/site/staticwebapp.config.json"), Path("release/api")
+          if not config.is_file():
+              raise SystemExit(f"The build did not leave {config}")
+          if api.exists():
+              if not (api / "package-lock.json").is_file():
+                  raise SystemExit("The build did not leave release/api/package-lock.json")
+              runtime = json.loads(config.read_text()).get("platform", {}).get("apiRuntime")
+              if not re.fullmatch("node:[0-9]+", str(runtime)):
+                  raise SystemExit("With an API, staticwebapp.config.json needs platform.apiRuntime"
+                                   f" as node:<version>, not {runtime}")
+      - id: package
+        name: Package the site and API
+        shell: python3 -I -S {0}
+        env:
+          COMMIT: ${{ forgejo.sha }}
+        run: |
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+          import shutil
+
+          env = os.environ
+          source, package = Path("release"), Path("package")
+
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+
+          def copy(path, target, root, parents=()):
+              # Azure stores no links, and npm links local packages. Copy what
+              # each link points to, and refuse one that leaves its own folder.
+              try:
+                  real = path.resolve(strict=True)
+              except (OSError, RuntimeError):
+                  raise SystemExit(f"Broken link: {path}") from None
+              require(real == root or root in real.parents, f"Link leaves {root.name}: {path}")
+              if real.is_dir():
+                  require(real not in parents, f"Link loop: {path}")
+                  target.mkdir()
+                  for child in sorted(real.iterdir()):
+                      # Command shims are unused at run time.
+                      if (real.name, child.name) != ("node_modules", ".bin"):
+                          copy(child, target / child.name, root, (*parents, real))
+              else:
+                  require(real.is_file(), f"Not a file: {path}")
+                  shutil.copyfile(real, target)
+
+          def dependencies(api):
+              # Every production package in the lock, at its locked version.
+              lock = json.loads((api / "package-lock.json").read_text())["packages"]
+              count = 0
+              for name, entry in lock.items():
+                  if "node_modules/" not in name or any(
+                          entry.get(key) for key in ("dev", "optional", "devOptional", "peer", "extraneous")):
+                      continue
+                  locked = lock[entry["resolved"]] if entry.get("link") else entry
+                  try:
+                      found = json.loads((api / name / "package.json").read_text())
+                  except OSError:
+                      raise SystemExit(f"API dependency missing: {name}") from None
+                  require(found.get("version") == locked.get("version"), f"API dependency version differs: {name}")
+                  count += 1
+              print("API dependencies present:", count)
+
+          names = {path.name for path in source.iterdir()}
+          require(names in ({"site"}, {"site", "api"}), "release must hold site and, if there is one, api")
+          package.mkdir()
+          for name in sorted(names):
+              copy(source / name, package / name, (source / name).resolve())
+          require((package / "site/staticwebapp.config.json").is_file(), "site has no staticwebapp.config.json")
+          if "api" in names:
+              dependencies(package / "api")
+          stamp = package / "site/release.json"
+          require(not stamp.exists(), "The build must not write release.json")
+          stamp.write_text(json.dumps({"sha": env["COMMIT"], "run": env["FORGEJO_RUN_ID"]}) + "\n")
+
+          sums = []
+          for path in sorted(package.rglob("*")):
+              if path.is_file():
+                  name = path.relative_to(package).as_posix()
+                  require(name.isprintable(), "Unprintable file name")
+                  with path.open("rb") as file:
+                      sums.append(f"{hashlib.file_digest(file, 'sha256').hexdigest()}  {name}\n")
+          manifest = package / "SHA256SUMS"
+          manifest.write_text("".join(sums), encoding="utf-8")
+          digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+          with open(env["FORGEJO_OUTPUT"], "a", encoding="utf-8") as output:
+              print("manifest=" + digest, file=output)
+          print(len(sums), "files, manifest", digest)
+      # A site-owned test of package/ may go here. Publish refuses a package it changed.
+      - uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: site-package
+          path: package
+          if-no-files-found: error
+          retention-days: 14
+
+  # The only job that can sign in. It checks nothing out and runs nothing from the package.
+  publish:
+    needs: build
+    runs-on: forit-azure-deploy
+    container:
+      image: docker.io/library/node:22-bookworm@sha256:a9d1a8d55c021ed343f07bf360b214da01a663c00e1ea1ab925e64b296611a31
+    enable-openid-connect: true
+    timeout-minutes: 30
+    steps:
+      - uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: site-package
+          path: package
+      - name: Verify the package, sign in and upload
+        shell: python3 -I -S {0}
+        env:
+          COMMIT: ${{ forgejo.sha }}
+          MANIFEST: ${{ needs.build.outputs.manifest }}
+          JOB_TOKEN: ${{ forgejo.token }}
+        run: |
+          import base64
+          import hashlib
+          import http.client
+          import json
+          import os
+          import re
+          import resource
+          import subprocess
+          import tempfile
+          from pathlib import Path
+          from urllib.parse import urlencode
+
+          env = os.environ
+          package = Path("package")
+          # Microsoft's stable upload client, the one its SWA CLI downloads.
+          CLIENT_HOST = "swalocaldeployv2-bndtgugjgqc3dhdx.b01.azurefd.net"
+          CLIENT_PATH = "/downloads/a58ffd5ddfced557500b295844f2490acc313951/linux/StaticSitesClient"
+          CLIENT_SHA256 = "0a3c8166b05fa427ed57386d9ba3d82d4f3f3e4f66fabc26c1f934fa705458fa"
+          WINDOW = 12
+          secrets = []
+
+          class HTTPStatusError(Exception):
+              pass
+
+          class UploadError(Exception):
+              pass
+
+          class BranchError(Exception):
+              pass
+
+          def require(ok):
+              if not ok:
+                  raise ValueError
+
+          def keep(secret):
+              require(type(secret) is str and re.fullmatch(r"\S{16,}", secret))
+              secrets.append(secret)
+              return secret
+
+          def scrub(text):
+              # Also catches part of a credential inside a longer word.
+              def word(match):
+                  run = match[0]
+                  parts = (run[i:i + WINDOW] for i in range(len(run) - WINDOW + 1))
+                  return "[redacted]" if any(part in secret for part in parts for secret in secrets) else run
+
+              return re.sub(r"[\w.~+/=-]{%d,}" % WINDOW, word, text)
+
+          def call(host, method, path, headers=None, body=None):
+              # http.client follows no redirect. An error names the host and status only.
+              connection = http.client.HTTPSConnection(host, timeout=60)
+              try:
+                  connection.request(method, path, body, headers or {})
+                  response = connection.getresponse()
+                  if response.status != 200:
+                      raise HTTPStatusError(f"HTTP {response.status} from {host}")
+                  return response.read()
+              finally:
+                  connection.close()
+
+          def verify():
+              require(env["FORGEJO_RUN_ATTEMPT"] == "1")
+              manifest = (package / "SHA256SUMS").read_bytes()
+              require(hashlib.sha256(manifest).hexdigest() == env["MANIFEST"])
+              expected = {line[66:]: line[:64] for line in manifest.decode().splitlines()}
+              found = {}
+              for path in package.rglob("*"):
+                  require(not path.is_symlink())
+                  if not path.is_dir():
+                      require(path.is_file())
+                      with path.open("rb") as file:
+                          found[path.relative_to(package).as_posix()] = hashlib.file_digest(file, "sha256").hexdigest()
+              del found["SHA256SUMS"]
+              require(found == expected)
+              require(json.loads((package / "site/release.json").read_text())
+                      == {"sha": env["COMMIT"], "run": env["FORGEJO_RUN_ID"]})
+              tops = {name.split("/")[0] for name in found}
+              require(tops in ({"site"}, {"site", "api"}))
+              if "api" not in tops:
+                  return {}
+              config = json.loads((package / "site/staticwebapp.config.json").read_text())
+              runtime = re.fullmatch("node:([0-9]+)", config["platform"]["apiRuntime"])
+              require(runtime)
+              return {"API_LOCATION": "api", "SKIP_API_BUILD": "true",
+                      "FUNCTION_LANGUAGE": "node", "FUNCTION_LANGUAGE_VERSION": runtime[1]}
+
+          def download(folder):
+              content = call(CLIENT_HOST, "GET", CLIENT_PATH)
+              require(hashlib.sha256(content).hexdigest() == CLIENT_SHA256)
+              client = Path(folder, "StaticSitesClient")
+              client.write_bytes(content)
+              client.chmod(0o700)
+              return client
+
+          def current():
+              # A run that waited, or was overtaken, must not put an older commit back.
+              name = env["FORGEJO_REF"].removeprefix("refs/heads/")
+              branch = json.loads(call(env["ISSUER"].split("/")[2], "GET",
+                                       "/api/v1/repos/" + env["FORGEJO_REPOSITORY"] + "/branches/" + name,
+                                       {"Authorization": "token " + env["JOB_TOKEN"]}))
+              if branch["protected"] is not True:
+                  raise BranchError(name + " is not protected")
+              if branch["commit"]["id"] != env["COMMIT"]:
+                  raise BranchError(name + " has a newer commit; if that one has no green run, start one by hand")
+
+          def assertion():
+              host = env["ISSUER"].split("/")[2]
+              path = f"/api/actions/_apis/pipelines/workflows/{env['FORGEJO_RUN_ID']}/idtoken?placeholder=true"
+              require(env["ACTIONS_ID_TOKEN_REQUEST_URL"] == "https://" + host + path)
+              path += "&" + urlencode({"audience": "api://AzureADTokenExchange"})
+              headers = {"Authorization": "Bearer " + keep(env.pop("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))}
+              token = keep(json.loads(call(host, "GET", path, headers))["value"])
+              payload = token.split(".")[1]
+              claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+              # Azure decides on issuer, audience and subject. The rest ties the token to
+              # this run. Stop here before showing Azure another one.
+              wanted = {"iss": env["ISSUER"], "aud": "api://AzureADTokenExchange", "sub": env["SUBJECT"],
+                        "ref": env["FORGEJO_REF"], "sha": env["COMMIT"], "event_name": env["FORGEJO_EVENT_NAME"],
+                        "run_id": env["FORGEJO_RUN_ID"], "run_attempt": "1"}
+              require(all(claims.get(name) == value for name, value in wanted.items()))
+              return token
+
+          def deployment_secret(identity):
+              form = urlencode({
+                  "client_id": env["CLIENT"],
+                  "scope": "https://management.azure.com/.default",
+                  "grant_type": "client_credentials",
+                  "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                  "client_assertion": identity,
+              })
+              reply = json.loads(call("login.microsoftonline.com", "POST", "/" + env["TENANT"] + "/oauth2/v2.0/token",
+                                      {"Content-Type": "application/x-www-form-urlencoded"}, form))
+              require(reply["token_type"] == "Bearer")
+              headers = {"Authorization": "Bearer " + keep(reply["access_token"]), "Content-Length": "0"}
+              reply = json.loads(call("management.azure.com", "POST",
+                                      env["SITE"] + "/listSecrets?api-version=2022-03-01", headers))
+              return keep(reply["properties"]["apiKey"])
+
+          def upload(client, api, secret):
+              # The client gets its own settings and nothing else from this job.
+              settings = {
+                  "PATH": env["PATH"], "HOME": str(client.parent), "TMPDIR": str(client.parent),
+                  "DEPLOYMENT_ACTION": "upload", "DEPLOYMENT_PROVIDER": "SwaCli", "DEPLOYMENT_TOKEN": secret,
+                  "REPOSITORY_BASE": str(package.resolve()), "APP_LOCATION": "site", "CONFIG_FILE_LOCATION": "site",
+                  "SKIP_APP_BUILD": "true", "VERBOSE": "false", **api,
+              }
+              with subprocess.Popen([str(client)], env=settings, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, encoding="utf-8", errors="replace") as process:
+                  for line in process.stdout:
+                      print(scrub(line), end="", flush=True)
+              if process.returncode:
+                  raise UploadError(f"the client exited {process.returncode}")
+
+          def main():
+              resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+              stage = "package verification"
+              try:
+                  with tempfile.TemporaryDirectory() as folder:
+                      api = verify()
+                      stage = "client download"
+                      client = download(folder)
+                      stage = "branch check"
+                      current()
+                      stage = "ID token request"
+                      identity = assertion()
+                      stage = "Azure sign-in and secret read"
+                      secret = deployment_secret(identity)
+                      stage = "last branch check"
+                      current()
+                      stage = "upload"
+                      upload(client, api, secret)
+              except Exception as error:
+                  detail = f": {error}" if isinstance(error, (HTTPStatusError, UploadError, BranchError)) else ""
+                  raise SystemExit(f"Publish failed during {stage}{detail}") from None
+              print("Uploaded", env["COMMIT"], "in run", env["FORGEJO_RUN_ID"])
+
+          if __name__ == "__main__":
+              main()
+
+  # Reads the site as a visitor does. No sign-in.
+  check:
+    needs: [build, publish]
+    runs-on: forit-release
+    timeout-minutes: 15
+    steps:
+      - name: Read the published commit, run and pages from outside
+        shell: python3 -I -S {0}
+        env:
+          COMMIT: ${{ forgejo.sha }}
+        run: |
+          import http.client
+          import json
+          import os
+          import time
+
+          env = os.environ
+          SECONDS = 600
+
+          def read(host, path):
+              connection = http.client.HTTPSConnection(host, timeout=30)
+              try:
+                  connection.request("GET", path, headers={"Cache-Control": "no-cache"})
+                  response = connection.getresponse()
+                  body = response.read()
+                  # A redirect is not followed, so it fails here.
+                  return body.decode("utf-8", "replace") if response.status == 200 else f"HTTP {response.status}", response.status
+              finally:
+                  connection.close()
+
+          def problem(host, path, text):
+              """Nothing when the page is right, or what is wrong with it."""
+              try:
+                  body, status = read(host, path)
+                  if status != 200:
+                      return body
+                  if text is not None:
+                      return None if text in body else "expected text missing"
+                  live = json.loads(body)
+                  if live == {"sha": env["COMMIT"], "run": env["FORGEJO_RUN_ID"]}:
+                      return None
+                  return f"serves commit {live.get('sha')} of run {live.get('run')}"
+              except (OSError, http.client.HTTPException, ValueError, AttributeError) as error:
+                  return type(error).__name__
+
+          def main():
+              hosts = env["HOSTS"].split()
+              # The query keeps an edge cache from answering for this run.
+              release = [(host, "/release.json?run=" + env["FORGEJO_RUN_ID"], None) for host in hosts]
+              pages = [(host, *line.split(" ", 1)) for host in hosts for line in env["CHECKS"].splitlines()]
+              deadline = time.monotonic() + SECONDS
+              for wanted in (release, pages):
+                  # Pages count only once every host serves this commit and run.
+                  while wanted:
+                      wrong = [(item, problem(*item)) for item in wanted]
+                      for (host, path, _), why in wrong:
+                          print("wrong" if why else "ok", host + path, why or "", flush=True)
+                      wanted = [item for item, why in wrong if why]
+                      if wanted and time.monotonic() >= deadline:
+                          raise SystemExit("The site is not right. Revert on the branch to go back")
+                      if wanted:
+                          time.sleep(10)
+              print("Live:", env["COMMIT"], "from run", env["FORGEJO_RUN_ID"])
+
+          if __name__ == "__main__":
+              main()

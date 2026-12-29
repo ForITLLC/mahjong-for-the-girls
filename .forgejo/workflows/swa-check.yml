@@ -1,0 +1,21 @@
+name: Check site
+'on':
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: forit-release
+    container:
+      image: docker.io/library/node:22-bookworm@sha256:a9d1a8d55c021ed343f07bf360b214da01a663c00e1ea1ab925e64b296611a31
+    timeout-minutes: 30
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ forgejo.sha }}
+          persist-credentials: false
+      - name: Build and test the site
+        run: bash .forgejo/build-site.sh
