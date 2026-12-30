@@ -24,7 +24,7 @@ or building the site requires no changes to events, contacts or staff.
 | Azure Static Web Apps | Web host | Serves the files, handles Microsoft sign-in and routes API calls to managed Azure Functions. |
 | [Public calendar](app/components/Events.tsx) | Browser | Fetches `/api/calendar` when the component mounts. If the request fails or the events field is missing or not an array, computes the recurring dates locally. |
 | [Calendar, events and contacts](api/src/functions) | Node 22 Functions | Resolve the schedule, serve public data and handle the administration API. |
-| [Data layer](api/src/db.js) | Functions worker | Pools connections to the site's dedicated Azure SQL database on a shared server. |
+| [Data layer](api/src/db.js) | Functions worker | Pools SQL connections when configured. The design calls for a dedicated Azure SQL database on a shared server. |
 
 ### Which dates appear
 
@@ -46,9 +46,12 @@ revision. The separate public `GET /api/events` lists visible SQL rows,
 including past ones, and returns an empty list if SQL is unavailable.
 
 **Posters follow the build.** [Prebuild](scripts/scrape-partiful.mjs)
-reads the same Partiful links. [Event pages](app/data/events.ts) use the
-generated Partiful IDs, including past ones, or a fixed set of recurring
-dates if that list is empty. SQL events do not generate static pages.
+tries to read the same Partiful links. The build can continue if it fails.
+[Event pages](app/data/events.ts) use the generated Partiful IDs, including
+past ones, or a fixed series of recurring dates if that list is empty.
+Rebuilding leaves the start dates in `SLOTS` unchanged. Check `POSTER_STEPS`
+before relying on a poster link for a later date. SQL events do not
+generate static pages, so a calendar link may lack a matching poster.
 [Seasonal posters](app/data/posters.ts) have their own IDs and artwork.
 
 ## 3. Replies, data and what must survive
@@ -59,10 +62,11 @@ dates if that list is empty. SQL events do not generate static pages.
   collects a name, email, response and, where relevant, party size.
   It attempts `POST /api/capture` and separately fills the contact form.
   The dialog does not wait for storage or reserve capacity.
-- [Express interest](app/components/ExpressInterest.tsx) also fills the
-  [contact form](app/components/Contact.tsx). Submitting that form opens
-  the visitor's mail app. The visitor still has to send the message.
-  The form itself makes no capture request.
+- [Express interest](app/components/ExpressInterest.tsx) replaces only the
+  message in the [contact form](app/components/Contact.tsx) with suggested
+  text. The name and email stay as entered. Submission requests a draft
+  via `mailto:`. This needs a valid recipient and a working mail handler.
+  The visitor must send the message. The form itself makes no capture request.
 
 The [SQL migration](db/migrations/001_init.sql) defines three tables.
 
@@ -112,15 +116,18 @@ the admin handlers return 503.
   and retains the artifact for 14 days. The publish job verifies the
   package and checks that the commit still heads protected `main` twice
   before uploading. No migration runs.
-- The last job checks the marker on all three hosts before checking
-  the home page text and an events field at `/api/calendar`. A passing
-  check does not establish which source supplied the calendar.
+- The last job requires HTTP 200 for each check. It first checks
+  that the JSON marker on all three hosts matches the expected commit
+  and run. On each host it then looks for the home title at `/` and the
+  literal text `"events"` at `/api/calendar`. This does not establish
+  that the calendar is valid, contains dates or uses a particular source.
   Forgejo run 51099 passed for `50f5d0c1` on 29 December 2026.
 
-**Recovery.** A failed final check can follow a successful upload. Compare
-the run and served markers before another release. If only the transfer
-failed, resolve it before starting a fresh run on current `main`. The
-workflow rejects reruns. To undo a faulty change, restore the affected
+**Recovery.** A failed final check can follow a successful upload. Hold
+other releases and compare the run, deployment history and markers on
+all three hosts. If only the transfer failed, resolve it before
+starting a fresh run on current `main`. The workflow rejects reruns.
+To undo a faulty change, restore the affected
 files through a reviewed pull request. Merging rebuilds and publishes
 a new commit. Check the new markers, home page, calendar and affected
 behavior. There is no old-package restore step. Site recovery leaves
@@ -138,6 +145,6 @@ SQL data and settings alone.
 **Open.** Item 10586 records the question of a preferred host, robots
 file and sitemap. The current source contains no robots file or sitemap.
 
-**Not proven.** Current live settings, database contents and backups,
-delivery of any reply, a tested database restore and the decision to
-resume writing are outside the evidence here.
+**Not proven.** Current settings, the actual SQL server, database and
+authentication method, stored records, backups, a tested restore, delivery
+of any reply and the decision to resume writing remain unverified.
